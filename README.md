@@ -1,140 +1,134 @@
-# Deploying a Private MinIO Service on Kubernetes
+<h1 align="center">SQL Report · MinIO Server</h1>
 
-This document provides a complete guide to deploying a MinIO object storage service within a Kubernetes cluster. The service will be exposed for internal cluster access only via a dedicated, private NGINX Ingress controller.
+<p align="center">
+  Private MinIO object storage for the SQL Report suite, deployable with Docker Compose or as plain Kubernetes manifests behind an internal-only NGINX Ingress.
+</p>
 
----
+<p align="center">
+  <img src="https://img.shields.io/badge/MinIO-latest-C72E49?style=flat-square&logo=minio&logoColor=white" alt="MinIO">
+  <img src="https://img.shields.io/badge/Kubernetes-manifests-326CE5?style=flat-square&logo=kubernetes&logoColor=white" alt="Kubernetes">
+  <img src="https://img.shields.io/badge/ingress--nginx-internal-009639?style=flat-square&logo=nginx&logoColor=white" alt="ingress-nginx">
+  <img src="https://img.shields.io/badge/Docker_Compose-v2-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose">
+  <img src="https://img.shields.io/badge/status-superseded-lightgrey?style=flat-square" alt="Status: superseded">
+</p>
 
-## Table of Contents
+> **Superseded:** this repository was continued as [storage-sql-report](https://github.com/luis122448/storage-sql-report),
+> which shares this history and adds a MinIO setup script and bucket lifecycle rules. Use that repository for new deployments.
 
-- [Deploying a Private MinIO Service on Kubernetes](#deploying-a-private-minio-service-on-kubernetes)
-  - [Table of Contents](#table-of-contents)
-  - [1. Prerequisites](#1-prerequisites)
-  - [2. Project Structure](#2-project-structure)
-  - [3. Kubernetes Manifests Overview](#3-kubernetes-manifests-overview)
-  - [4. Deployment Steps](#4-deployment-steps)
-    - [Step 1: Create the Namespace](#step-1-create-the-namespace)
-    - [Step 2: Create the MinIO Secret](#step-2-create-the-minio-secret)
-    - [Step 3: Deploy the Internal Ingress Controller](#step-3-deploy-the-internal-ingress-controller)
-    - [Step 4: Deploy the MinIO Application](#step-4-deploy-the-minio-application)
-  - [5. Accessing MinIO From Other Pods](#5-accessing-minio-from-other-pods)
+## About
 
----
+This repository holds the object storage layer of the SQL Report suite. The
+ingestor API ([api-sql-report](https://github.com/luis122448/api-sql-report), first developed as `data-ingestor-python`) writes its Parquet extracts to a `reports` bucket in
+this MinIO instance and reads them back when a client asks for a report. MinIO is meant to be reachable only from
+inside the cluster: the S3 API is published through a dedicated `nginx-internal` Ingress class whose controller has a
+`ClusterIP` service and no external IP.
 
-## 1. Prerequisites
-
-- A running Kubernetes cluster.
-- `kubectl` configured to interact with your cluster.
-- [Helm](https://helm.sh/docs/intro/install/) installed on your local machine.
-- A `StorageClass` available for PersistentVolumeClaims. If you don't have one, your cluster's default storage provisioner will be used.
-
-## 2. Project Structure
-
-This project contains the following Kubernetes configuration files:
-
-```
-/kubernetes
-├── deployment.yaml
-├── ingress.yaml
-├── pvc.yaml
-├── secret.yaml
-└── service.yml
+```mermaid
+flowchart LR
+    api[FastAPI ingestor<br/>api-sql-report] -->|S3 API :9000| ing[Ingress<br/>class nginx-internal]
+    ing --> svc[Service<br/>ClusterIP]
+    svc --> minio[MinIO<br/>minio-server]
+    minio --> pvc[(PVC<br/>/data)]
+    classDef current fill:#2563eb,stroke:#1e40af,color:#fff
+    class minio current
 ```
 
-## 3. Kubernetes Manifests Overview
+## Features
 
-- **`secret.yaml`**: Stores sensitive data for MinIO, specifically the `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`. The values are Base64 encoded.
-- **`pvc.yaml` (PersistentVolumeClaim)**: Requests 2Gi of persistent storage for MinIO to store its data. This ensures data survives pod restarts.
-- **`service.yml`**: Creates a `ClusterIP` service to provide a stable internal endpoint for the MinIO pods. The Ingress controller will route traffic to this service.
-- **`deployment.yaml`**: Defines the MinIO application itself. It specifies the container image, mounts the persistent volume, and consumes the credentials from the `secret.yaml` file.
-- **`ingress.yaml`**: Configures the routing rules for accessing the MinIO service. It uses the **internal-only** Ingress controller to make MinIO available at `http://minio.internal.local`.
+- **Docker Compose** service for a single host: S3 API on `9000`, web console on `9001`, data bind-mounted from `/var/lib/minio`.
+- **Kubernetes manifests** in `kubernetes/`: namespace `api-sql-reports`, Secret, PersistentVolumeClaim, Deployment, Service and Ingress.
+- **Credentials from a Secret**: `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` are injected with `secretKeyRef`; the committed `secret.yaml` only holds placeholders.
+- **Internal-only access** through a separate ingress-nginx controller installed with Helm (`nginx-internal` class, `ClusterIP` service).
 
-## 4. Deployment Steps
+## Tech stack
 
-Follow these steps to deploy the MinIO service.
+| Area | Technology |
+|------|------------|
+| Object storage | MinIO (`quay.io/minio/minio`) |
+| Orchestration | Kubernetes (Deployment, Service, PVC, Secret, Ingress) |
+| Ingress | ingress-nginx, installed with Helm as an internal-only class |
+| Single host | Docker Compose |
 
-### Step 1: Create the Namespace
-
-All resources for this application will be isolated in the `api-sql-reports` namespace. We define the namespace in its own manifest for good practice.
+## Getting started with Docker Compose
 
 ```bash
-kubectl apply -f kubernetes/namespace.yaml
+git clone https://github.com/luis122448/minio-server.git
+cd minio-server
+cat > .env <<'EOF'
+MINIO_ROOT_USER=<minio-root-user>
+MINIO_ROOT_PASSWORD=<minio-root-password>
+EOF
+sudo mkdir -p /var/lib/minio        # the compose volume is a bind mount to this path
+docker compose up -d
 ```
 
-### Step 2: Create the MinIO Secret
+The S3 API is then available on `http://localhost:9000` and the console on `http://localhost:9001`.
 
-First, apply the `secret.yaml` manifest to create the secret that holds the MinIO root user and password.
+## Deploying on Kubernetes
 
-```bash
-kubectl apply -f kubernetes/secret.yaml
-```
+**Prerequisites:** a cluster, `kubectl`, Helm, and a StorageClass for the PVC.
 
-### Step 3: Deploy the Internal Ingress Controller
+1. Install the internal ingress-nginx controller:
 
-For services that should only be accessible from within the Kubernetes cluster, we will deploy a private NGINX Ingress controller. This controller uses a `ClusterIP` service, making it unreachable from outside the cluster.
+   ```bash
+   helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+   helm repo update
+   helm install ingress-nginx-internal ingress-nginx/ingress-nginx \
+     --namespace ingress-nginx-internal --create-namespace \
+     --set controller.service.type=ClusterIP \
+     --set controller.ingressClassResource.name=nginx-internal \
+     --set controller.ingressClassResource.controllerValue="k8s.io/ingress-nginx-internal" \
+     --set controller.electionID=ingress-nginx-internal-leader \
+     --set controller.ingressClassResource.default=false
+   ```
 
-**1. Add the Helm Repository**
+2. Put base64-encoded credentials in `kubernetes/secret.yaml` (or create the Secret with `kubectl create secret`,
+   which keeps them out of Git), set `storageClassName` in `pvc.yaml` and the host in `ingress.yaml`, then apply:
 
-```bash
-helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
-helm repo update
-```
+   ```bash
+   kubectl apply -f kubernetes/namespace.yaml
+   kubectl apply -f kubernetes/secret.yaml
+   kubectl apply -f kubernetes/pvc.yaml
+   kubectl apply -f kubernetes/deployment.yaml
+   kubectl apply -f kubernetes/service.yml
+   kubectl apply -f kubernetes/ingress.yaml
+   ```
 
-**2. Install the Internal NGINX Ingress Controller**
+3. Open the console for debugging with a port-forward:
 
-This command installs a new controller with a specific Ingress Class (`nginx-internal`) and ensures its service is not exposed externally.
+   ```bash
+   kubectl get pods -n api-sql-reports
+   kubectl port-forward -n api-sql-reports <minio-pod-name> 9001:9001   # then http://localhost:9001
+   ```
 
-```bash
-helm install ingress-nginx-internal ingress-nginx/ingress-nginx \
-  --namespace ingress-nginx-internal \
-  --create-namespace \
-  --set controller.service.type=ClusterIP \
-  --set controller.ingressClassResource.name=nginx-internal \
-  --set controller.ingressClassResource.controllerValue="k8s.io/ingress-nginx-internal" \
-  --set controller.electionID=ingress-nginx-internal-leader \
-  --set controller.ingressClassResource.default=false
-```
+Other pods reach the S3 API at the host defined in `ingress.yaml` (port 80, routed to MinIO's `9000`).
 
-**3. Verify the Installation**
+### Notes on the manifests
 
-Check that the new pods are running and that the service has a `CLUSTER-IP` but no `EXTERNAL-IP`.
+These are worth fixing before reuse:
 
-```bash
-kubectl get pods -n ingress-nginx-internal
-kubectl get svc -n ingress-nginx-internal
-```
+- `ingress.yaml` points at a Service named `minio-service`, while `service.yml` creates `my-minio-service`.
+- The Deployment runs 2 replicas against a single `ReadWriteOnce` PVC; MinIO in this mode should run 1 replica.
+- `pvc.yaml` requests 1Gi from a cluster-specific StorageClass; change it to one available in your cluster.
 
-### Step 4: Deploy the MinIO Application
+## Configuration
 
-Now, deploy the remaining MinIO resources. It is safe to apply them all at once.
+| Variable | Where | Description |
+|----------|-------|-------------|
+| `MINIO_ROOT_USER` | `.env` / Secret `minio-secret` | MinIO root user (base64-encoded in the Secret) |
+| `MINIO_ROOT_PASSWORD` | `.env` / Secret `minio-secret` | MinIO root password (base64-encoded in the Secret) |
 
-```bash
-# Apply the Secret, PVC, Service, Deployment, and Ingress manifests
-kubectl apply -f kubernetes/namespace.yaml
-kubectl apply -f kubernetes/secret.yaml
-kubectl apply -f kubernetes/pvc.yaml
-kubectl apply -f kubernetes/deployment.yaml
-kubectl apply -f kubernetes/service.yml
-kubectl apply -f kubernetes/ingress.yaml
-```
+## Related repositories
 
-After a few moments, your MinIO instance will be running and accessible from within the cluster.
+| Repository | Role | Stack |
+|------------|------|-------|
+| [storage-sql-report](https://github.com/luis122448/storage-sql-report) | Successor of this repository: MinIO storage of the SQL Report suite | MinIO · Kubernetes |
+| [api-sql-report](https://github.com/luis122448/api-sql-report) | Scheduled Oracle extracts to Parquet, analytics API | FastAPI · pandas |
+| [dashboard-sql-report](https://github.com/luis122448/dashboard-sql-report) | Web dashboard for the reports | Angular 18 · Chart.js |
 
-## 5. Accessing MinIO From Other Pods
+## Author
 
-Once deployed, any application (e.g., a FastAPI backend) running inside the cluster can access the MinIO S3 API at the following stable DNS address:
+**Luis Antonio Calvo Quispe** · BBG Software
 
-**`http://minio.internal.local`**
-
-There is no need to include a port number. The internal Ingress controller handles routing from standard HTTP port 80 to MinIO's application port 9000.
-
-For the MinIO console, you can access it via port-forwarding for debugging purposes:
-
-```bash
-# Get the name of your MinIO pod
-kubectl get pods -n api-sql-reports
-
-# Port-forward to the pod (replace <minio-pod-name>)
-kubectl port-forward -n api-sql-reports <minio-pod-name> 9001:9001
-```
-
-Now, open your browser and navigate to `http://localhost:9001`. You can log in with the credentials defined in the `secret.yaml` file.
+- Portal: <https://bbg.pe>
+- GitHub: [@luis122448](https://github.com/luis122448)
